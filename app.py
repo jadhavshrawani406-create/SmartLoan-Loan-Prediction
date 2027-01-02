@@ -1,5 +1,8 @@
+import os
 import re
+from datetime import datetime
 import joblib
+from difflib import SequenceMatcher
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -9,12 +12,12 @@ from PIL import Image, ImageOps
 
 st.set_page_config(page_title="SmartLoan", page_icon="🏦", layout="centered")
 
-NAVY, BLUE, GREEN, RED = "#0B2E4F", "#0369A1", "#15803D", "#B91C1C"
+NAVY, BLUE, GREEN, RED = "#2E1A5E", "#5B3FB8", "#15803D", "#B91C1C"
 
 # ---------- Style: sky blue background, white cards ----------
 st.markdown(f"""
 <style>
-.stApp {{background: linear-gradient(180deg, #87CEEB 0%, #D6F0FB 45%, #F3FAFE 100%);}}
+.stApp {{background: #F6F3FD;}}
 header[data-testid="stHeader"] {{background: transparent;}}
 h1, h2, h3, p, label {{color: {NAVY} !important;}}
 div[data-testid="stForm"], div[data-testid="stMetric"] {{
@@ -23,22 +26,22 @@ div[data-testid="stForm"], div[data-testid="stMetric"] {{
 .stButton button, .stFormSubmitButton button {{
     background: {BLUE}; border: none; border-radius: 8px; width: 100%;}}
 .stButton button p, .stFormSubmitButton button p {{color: white !important;}}
+.block-container {{max-width: 1000px;}}
+.hero {{background: linear-gradient(135deg, #2E1A5E, #7B5CD6); border-radius: 22px;
+  padding: 36px; display: flex; flex-wrap: wrap; gap: 24px; align-items: center;}}
+.hero * {{color: white !important;}}
+.hero h1 {{font-size: 2.4rem; line-height: 1.2;}}
+.card {{background: white; border-radius: 16px; padding: 18px; min-height: 135px;
+  box-shadow: 0 4px 16px rgba(46,26,94,0.10); margin-bottom: 8px;}}
+.mock {{background: rgba(255,255,255,0.15); border-radius: 18px; padding: 20px;
+  min-width: 230px; margin-left: auto;}}
+.stButton button, .stFormSubmitButton button {{border-radius: 30px !important;}}
 </style>""", unsafe_allow_html=True)
 
 # ---------- Pictures (drawn in code, no internet needed) ----------
 def svg(body):
     return ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 180" width="700">'
             + body + '</svg>')
-
-HOUSE = svg(f'''<rect y="150" width="700" height="30" fill="#86C97B"/>
-<circle cx="620" cy="45" r="28" fill="#FFD54A"/>
-<path d="M90 80 L170 25 L250 80Z" fill="{NAVY}"/>
-<rect x="108" y="80" width="124" height="70" fill="white"/>
-<rect x="153" y="105" width="34" height="45" fill="{BLUE}"/>
-<path d="M350 65 L440 25 L530 65Z" fill="{BLUE}"/>
-<rect x="362" y="65" width="156" height="85" fill="white"/>
-<g fill="{NAVY}"><rect x="380" y="78" width="14" height="72"/>
-<rect x="433" y="78" width="14" height="72"/><rect x="486" y="78" width="14" height="72"/></g>''')
 
 DOCS = svg(f'''<rect x="230" y="20" width="130" height="150" rx="10" fill="white"/>
 <g stroke="{BLUE}" stroke-width="8"><path d="M250 55h90M250 80h90M250 105h60"/></g>
@@ -61,7 +64,7 @@ def file_to_image(file):
         return pdf[0].render(scale=2).to_pil().convert("RGB")
     return ImageOps.exif_transpose(Image.open(file)).convert("RGB")
 
-def read_pan(file):
+def read_card(file):
     lines = load_reader().readtext(np.array(file_to_image(file)), detail=0)
     to_letter = str.maketrans("01582", "OISBZ")
     to_digit = str.maketrans("OISBZ", "01582")
@@ -74,14 +77,19 @@ def read_pan(file):
                      + p[9].translate(to_letter))
             if re.fullmatch(r"[A-Z]{5}[0-9]{4}[A-Z]", fixed):
                 found.add(fixed)
-    return found
+    return found, lines
 
-def inr(n):
-    s = str(round(n))
-    if len(s) <= 3:
-        return "₹" + s
-    head = re.sub(r"\B(?=(\d{2})+$)", ",", s[:-3])
-    return f"₹{head},{s[-3:]}"
+def name_score(name, lines):
+    typed = re.findall(r"[A-Z]+", name.upper())
+    best = 0.0
+    for line in lines:
+        words = re.findall(r"[A-Z]+", line.upper())
+        if typed and words:
+            # every typed word must match a word on the same line
+            score = min(max(SequenceMatcher(None, t, w).ratio() for w in words)
+                        for t in typed)
+            best = max(best, score)
+    return best
 
 # ---------- Charts ----------
 def style(fig, height):
@@ -123,15 +131,79 @@ def go_to(page):
     st.session_state.page = page
     st.rerun()
 
-st.title("🏦 SmartLoan")
-st.write("Check your loan eligibility in three steps.")
+def inr(n):
+    t = str(round(n))
+    if len(t) <= 3:
+        return "₹" + t
+    head = re.sub(r"\B(?=(\d{2})+$)", ",", t[:-3])
+    return f"₹{head},{t[-3:]}"
+
+HISTORY = "history.csv"
+
+def save_history():
+    data = st.session_state.data
+    score = round(float(model.predict_proba(pd.DataFrame([data]))[0][1]) * 100)
+    entry = pd.DataFrame([{
+        "Date": datetime.now().strftime("%d-%m-%Y %H:%M"),
+        "Name": st.session_state.name,
+        "Loan amount": inr(data["LoanAmount"] * 1000),
+        "Score": f"{score}%",
+        "Result": "Approved" if score >= 50 else "Rejected"}])
+    entry.to_csv(HISTORY, mode="a", header=not os.path.exists(HISTORY), index=False)
+
+menu = st.radio("Menu", ["Apply for loan", "EMI calculator", "Recent history"],
+                horizontal=True, label_visibility="collapsed")
+
+if menu == "Apply for loan" and st.session_state.page == 1:
+    st.markdown("""<div class="hero"><div style="flex:1; min-width:260px;">
+<h1>Smart loan checks<br>made simple</h1>
+<p>Enter your details, verify documents and see your estimate with reasons.</p></div>
+<div class="mock"><p>Sample result</p><h2>Approval score 72%</h2>
+<p>✅ Repayment history<br>✅ Income<br>⚠️ Loan amount</p></div></div>""",
+                unsafe_allow_html=True)
+    st.subheader("What SmartLoan does")
+    cards = [("📝 Quick application", "One short form for your loan details."),
+             ("🔍 PAN matching", "Demo OCR check of the typed PAN number."),
+             ("📊 Clear reasons", "See what raised or lowered your score.")]
+    for col, (head, text) in zip(st.columns(3), cards):
+        col.markdown(f'<div class="card"><b>{head}</b><p>{text}</p></div>',
+                     unsafe_allow_html=True)
+
+if menu == "Recent history":
+    st.subheader("Recent history")
+    if os.path.exists(HISTORY):
+        history = pd.read_csv(HISTORY)
+        st.dataframe(history.tail(10).iloc[::-1], hide_index=True)
+        if st.button("Clear history"):
+            os.remove(HISTORY)
+            st.rerun()
+    else:
+        st.info("No applications yet.")
+    st.stop()
+
+if menu == "EMI calculator":
+    st.subheader("EMI calculator")
+    principal = st.number_input("Loan amount", min_value=10000, value=500000, step=10000)
+    rate = st.slider("Interest rate (% per year)", 1.0, 20.0, 9.0, 0.1)
+    months = st.slider("Loan term (months)", 6, 360, 60, 6)
+    r = rate / 1200
+    emi = principal * r * (1 + r) ** months / ((1 + r) ** months - 1)
+    total = emi * months
+    a, b, c = st.columns(3)
+    a.metric("Monthly EMI", inr(emi))
+    b.metric("Total interest", inr(total - principal))
+    c.metric("Total payment", inr(total))
+    style(go.Figure(go.Pie(labels=["Principal", "Interest"],
+                           values=[principal, total - principal], hole=0.6,
+                           marker_colors=[BLUE, "#F59E0B"])), 320)
+    st.stop()
+
 steps = ["1. Your details", "2. Documents", "3. Result"]
 for i, (col, label) in enumerate(zip(st.columns(3), steps), start=1):
     col.markdown(f"**✅ {label}**" if i < st.session_state.page else
                  f"**🔵 {label}**" if i == st.session_state.page else f"⚪ {label}")
 
 if st.session_state.page == 1:
-    st.image(HOUSE)
     with st.form("details"):
         st.subheader("Applicant details")
         a, b = st.columns(2)
@@ -170,7 +242,10 @@ elif st.session_state.page == 2:
     types = ["pdf", "jpg", "jpeg", "png"]
     id_file = st.file_uploader("Upload PAN card", type=types)
     income_file = st.file_uploader("Upload income proof (salary slip)", type=types)
-    if st.button("Verify and see result"):
+    current = (pan, aadhaar, getattr(id_file, "file_id", None),
+               getattr(income_file, "file_id", None))
+    if st.button("Verify documents"):
+        st.session_state.pop("report", None)
         if not re.fullmatch(r"[A-Z]{5}[0-9]{4}[A-Z]", pan):
             st.error("Invalid PAN format.")
         elif not re.fullmatch(r"[0-9]{12}", aadhaar):
@@ -179,10 +254,27 @@ elif st.session_state.page == 2:
             st.error("Upload both documents.")
         else:
             with st.spinner("Reading PAN card..."):
-                found = read_pan(id_file)
-            if pan in found:
-                go_to(3)
-            st.error("Typed PAN was not found on the card. Check it or upload a clearer file.")
+                found, lines = read_card(id_file)
+            score = name_score(st.session_state.name, lines)
+            name_mark = "✅" if score >= 0.85 else "⚠️" if score >= 0.7 else "❌"
+            st.session_state.report = {
+                "inputs": current,
+                "passed": pan in found and score >= 0.7,
+                "rows": [
+                    ("PAN on card", "✅" if pan in found else "❌", "Typed PAN compared with card"),
+                    ("Name on card", name_mark, f"Best match {score:.0%}"),
+                    ("Aadhaar format", "✅", "12 digits only, not verified"),
+                    ("Income proof", "⚠️", "Uploaded, contents not checked")]}
+
+    report = st.session_state.get("report")
+    if report and report["inputs"] == current:
+        st.subheader("Verification report")
+        st.table(pd.DataFrame(report["rows"], columns=["Check", "Status", "Detail"]))
+        if not report["passed"]:
+            st.error("Verification failed. Check your details or upload a clearer card.")
+        elif st.button("See loan result"):
+            save_history()
+            go_to(3)
 
 else:
     data = st.session_state.data
